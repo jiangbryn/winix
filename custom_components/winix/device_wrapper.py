@@ -107,20 +107,12 @@ class WinixDeviceWrapper:
         self.filter_max_life = DEFAULT_FILTER_MAX_LIFE_HOURS
 
         self.device_stub = device_stub
-        self._alias = device_stub.alias
         self._features = Features()
 
-    async def async_initialize(self, token: str, uuid: str, models: ModelsInfo) -> None:
+    async def async_initialize(self, models: ModelsInfo) -> None:
         """Fetch product-type-specific initialization data."""
         if self.is_air_purifier:
             self.filter_max_life = models.get_filter_max_life(self.device_stub.model_id)
-            self._logger.debug(
-                "%s: initialized air purifier device with filter_max_life=%d hours",
-                self._alias,
-                self.filter_max_life,
-            )
-        else:
-            self._logger.debug("%s: initialized device", self._alias)
 
     def update_features(self) -> None:
         """Update the supported features based on the current state."""
@@ -135,31 +127,8 @@ class WinixDeviceWrapper:
         self._update_common_flags()
         if self.is_air_purifier:
             self._update_air_purifier_flags()
-            self._logger.debug(
-                "%s: updated connected=%s, on=%s, auto=%s, manual=%s, sleep=%s, "
-                "airflow=%s, plasma=%s",
-                self._alias,
-                self._connected,
-                self._on,
-                self._auto,
-                self._manual,
-                self._sleep,
-                self._state.get(ATTR_AIRFLOW),
-                self._plasma_on,
-            )
         elif self.is_dehumidifier:
             self._update_dehumidifier_flags()
-            self._logger.debug(
-                "%s: updated on=%s, auto_dry=%s, mode=%s, airflow=%s, "
-                "uv_sanitize=%s, water_tank=%s",
-                self._alias,
-                self._on,
-                self._auto_dry,
-                self._state.get(ATTR_MODE),
-                self._state.get(ATTR_AIRFLOW),
-                self._uv_sanitize,
-                self._water_tank,
-            )
 
     def _update_common_flags(self) -> None:
         """Refresh device-common flags from the latest state."""
@@ -350,7 +319,6 @@ class WinixDeviceWrapper:
             self._on = True
             self._state[ATTR_POWER] = ON_VALUE
 
-            self._logger.debug("%s => turned on", self._alias)
             await self._driver.turn_on()
 
     async def async_turn_on(self) -> None:
@@ -367,7 +335,6 @@ class WinixDeviceWrapper:
             # next refresh reconciles.
             self._state[ATTR_POWER] = OFF_VALUE
 
-            self._logger.debug("%s => turned off", self._alias)
             await self._driver.turn_off()
 
     async def async_set_mode(self, mode: str) -> None:
@@ -378,7 +345,7 @@ class WinixDeviceWrapper:
         """
 
         if mode not in self._driver.state_keys[ATTR_MODE]:
-            self._logger.error("%s => unsupported mode=%s", self._alias, mode)
+            self._logger.error("Unsupported mode")
             return
 
         if self.is_air_purifier:
@@ -393,7 +360,6 @@ class WinixDeviceWrapper:
                     AIRFLOW_LOW  # Something other than AIRFLOW_SLEEP
                 )
 
-                self._logger.debug("%s => set mode=auto", self._alias)
                 await self._driver.auto()
             elif mode == MODE_MANUAL:
                 if self._manual:
@@ -406,7 +372,6 @@ class WinixDeviceWrapper:
                     AIRFLOW_LOW  # Something other than AIRFLOW_SLEEP
                 )
 
-                self._logger.debug("%s => set mode=manual", self._alias)
                 await self._driver.manual()
         elif self.is_dehumidifier:
             if self._state.get(ATTR_MODE) == mode:
@@ -421,7 +386,6 @@ class WinixDeviceWrapper:
             self._plasma_on = True
             self._state[ATTR_PLASMA] = ON_VALUE
 
-            self._logger.debug("%s => set plasmawave=on", self._alias)
             await self._driver.plasmawave_on()
 
     async def async_plasmawave_off(self, force: bool = False) -> None:
@@ -431,7 +395,6 @@ class WinixDeviceWrapper:
             self._plasma_on = False
             self._state[ATTR_PLASMA] = OFF_VALUE
 
-            self._logger.debug("%s => set plasmawave=off", self._alias)
             await self._driver.plasmawave_off()
 
     @property
@@ -489,7 +452,6 @@ class WinixDeviceWrapper:
             self._state[ATTR_AIRFLOW] = AIRFLOW_SLEEP
             self._state[ATTR_MODE] = MODE_MANUAL
 
-            self._logger.debug("%s => set mode=sleep", self._alias)
             await self._driver.sleep()
 
     async def async_set_speed(self, speed) -> None:
@@ -502,7 +464,6 @@ class WinixDeviceWrapper:
             await self.async_ensure_on()
             await self.async_set_mode(MODE_MANUAL)
 
-            self._logger.debug("%s => set speed=%s", self._alias, speed)
             await getattr(self._driver, speed)()
         elif self.is_dehumidifier:
             if self._state.get(ATTR_AIRFLOW) == speed:
@@ -526,7 +487,6 @@ class WinixDeviceWrapper:
                 raise ValueError(f"Invalid preset mode: {preset_mode}")
 
         await self.async_ensure_on()
-        self._logger.debug("%s => set mode=%s", self._alias, preset_mode)
 
         if preset_mode == PRESET_MODE_SLEEP:
             await self.async_sleep()

@@ -1,20 +1,17 @@
-"""Config flow for Winix purifier."""
+"""Interactive login for the Winix integration."""
 
 from collections.abc import Mapping
 from typing import Any
 
 import probatio
-from winix import auth
-
 from homeassistant import config_entries
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.data_entry_flow import FlowResult
 
-from .const import LOGGER, WINIX_AUTH_RESPONSE, WINIX_DOMAIN, WINIX_NAME
+from .const import REFRESH_TOKEN, WINIX_DOMAIN, WINIX_NAME
 from .helpers import Helpers, WinixException
 
 REAUTH_SCHEMA = probatio.Schema({probatio.Required(CONF_PASSWORD): str})
-
 AUTH_DATA_SCHEMA = probatio.Schema(
     {
         probatio.Required(CONF_USERNAME): str,
@@ -24,91 +21,56 @@ AUTH_DATA_SCHEMA = probatio.Schema(
 
 
 class WinixFlowHandler(config_entries.ConfigFlow, domain=WINIX_DOMAIN):
-    """Config flow handler."""
+    """Only persist an account name and a refresh token."""
 
-    VERSION = 1
+    VERSION = 2
 
-    def __init__(self) -> None:
-        """Start a config flow."""
-        self._reauth_unique_id = None
-
-    async def _validate_input(self, username: str, password: str):
-        """Validate the user input."""
+    async def _login(self, username: str, password: str, errors: dict) -> dict | None:
         try:
-            auth_response = await Helpers.async_login(self.hass, username, password)
+            token = await Helpers.async_login(self.hass, username, password)
         except WinixException as err:
             if err.result_code == "UserNotFoundException":
-                return {"errors": {"base": "invalid_user"}, WINIX_AUTH_RESPONSE: None}
-
-            LOGGER.error("Unexpected error during authentication: %s", err)
-
-            return {
-                "errors": {"base": "invalid_auth"},
-                WINIX_AUTH_RESPONSE: None,
-            }
-        else:
-            return {"errors": None, WINIX_AUTH_RESPONSE: auth_response}
+                errors["base"] = "invalid_user"
+            else:
+                errors["base"] = "invalid_auth" if err.result_code else "cannot_connect"
+            return None
+        if not isinstance(token, str) or not token:
+            errors["base"] = "invalid_auth"
+            return None
+        return {CONF_USERNAME: username, REFRESH_TOKEN: token}
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
-        """Handle a flow initialized by the user."""
-
+        """Validate credentials before creating an entry."""
         errors: dict[str, str] = {}
         if user_input is not None:
-            username = user_input[CONF_USERNAME]
-            errors_and_auth = await self._validate_input(
-                username, user_input[CONF_PASSWORD]
-            )
-            errors = errors_and_auth["errors"]
-            if not errors:
-                auth_response: auth.WinixAuthResponse = errors_and_auth[
-                    WINIX_AUTH_RESPONSE
-                ]
-                await self.async_set_unique_id(username)
-                self._abort_if_unique_id_configured()
-                return self.async_create_entry(
-                    title=WINIX_NAME,
-                    data={**user_input, WINIX_AUTH_RESPONSE: auth_response},
-                )
-
+            username = user_input[CONF_USERNAME].strip()
+            await self.async_set_unique_id(username)
+            self._abort_if_unique_id_configured()
+            if data := await self._login(username, user_input[CONF_PASSWORD], errors):
+                return self.async_create_entry(title=WINIX_NAME, data=data)
         return self.async_show_form(
-            step_id="user",
-            data_schema=AUTH_DATA_SCHEMA,
-            errors=errors,
+            step_id="user", data_schema=AUTH_DATA_SCHEMA, errors=errors
         )
 
     async def async_step_reauth(self, entry_data: Mapping[str, Any]) -> FlowResult:
-        # pylint: disable=unused-argument
-        """Handle reauthentication."""
-        self._reauth_unique_id = self.context["unique_id"]
+        """Reauthenticate the entry selected by HA."""
         return await self.async_step_reauth_confirm()
 
-    async def async_step_reauth_confirm(self, user_input=None):
-        """Handle reauthentication."""
-        errors = {}
-        existing_entry = await self.async_set_unique_id(self._reauth_unique_id)
-        username = existing_entry.data[CONF_USERNAME]
+    async def async_step_reauth_confirm(self, user_input=None) -> FlowResult:
+        """Replace stored data completely on a successful login."""
+        entry = self._get_reauth_entry()
+        username = entry.data.get(CONF_USERNAME) or entry.unique_id
+        if not username:
+            return self.async_abort(reason="unknown")
+        errors: dict[str, str] = {}
         if user_input is not None:
-            password = user_input[CONF_PASSWORD]
-            errors_and_auth = await self._validate_input(username, password)
-            errors = errors_and_auth["errors"]
-            if not errors:
-                auth_response = errors_and_auth[WINIX_AUTH_RESPONSE]
-                self.hass.config_entries.async_update_entry(
-                    existing_entry,
-                    data={
-                        **existing_entry.data,
-                        CONF_PASSWORD: password,
-                        WINIX_AUTH_RESPONSE: auth_response,
-                    },
-                )
-                await self.hass.config_entries.async_reload(existing_entry.entry_id)
-                return self.async_abort(reason="reauth_successful")
-
+            if data := await self._login(username, user_input[CONF_PASSWORD], errors):
+                return self.async_update_reload_and_abort(entry, data=data)
         return self.async_show_form(
-            description_placeholders={CONF_USERNAME: username},
             step_id="reauth_confirm",
+            description_placeholders={CONF_USERNAME: username},
             data_schema=REAUTH_SCHEMA,
             errors=errors,
         )

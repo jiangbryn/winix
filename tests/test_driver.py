@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import aiohttp
 import pytest
+from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.winix.const import ATTR_POWER, OFF_VALUE
 from custom_components.winix.driver import (
@@ -12,7 +13,8 @@ from custom_components.winix.driver import (
     AirPurifierDriver,
     DehumidifierDriver,
 )
-from homeassistant.exceptions import HomeAssistantError
+
+from .common import set_json_body
 
 # ---------------------------------------------------------------------------
 # AirPurifierDriver tests
@@ -51,7 +53,7 @@ async def test_turn_off(
 
 
 async def test_control_success(mock_airpurifier_driver) -> None:
-    """Test _rpc_attr sends the correct request and reads the response."""
+    """Test _rpc_attr sends the correct request and releases the response."""
 
     response = Mock()
     response.raise_for_status = Mock()
@@ -68,9 +70,10 @@ async def test_control_success(mock_airpurifier_driver) -> None:
         value="0",
     )
     mock_airpurifier_driver._client.get.assert_awaited_once_with(  # noqa: SLF001
-        expected_url, headers=HEADERS
+        expected_url, headers=HEADERS, timeout=10, allow_redirects=False
     )
-    response.text.assert_awaited_once()
+    response.text.assert_not_awaited()
+    response.release.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -167,7 +170,7 @@ async def test_get_state_handles_non_string_connection_payload(
     """Test get_state treats non-string connection payloads as disconnected."""
     connection_response = Mock()
     connection_response.raise_for_status = Mock()
-    connection_response.json = AsyncMock(return_value={"body": {"connYn": payload}})
+    set_json_body(connection_response, {"body": {"connYn": payload}})
     mock_airpurifier_driver._client.get = AsyncMock(  # noqa: SLF001
         return_value=connection_response
     )
@@ -186,9 +189,7 @@ async def test_get_state_assumes_connected_on_connection_status_429(
     )
     state_response = Mock()
     state_response.raise_for_status = Mock()
-    state_response.json = AsyncMock(
-        return_value={"body": {"data": [{"attributes": {"A02": "1"}}]}}
-    )
+    set_json_body(state_response, {"body": {"data": [{"attributes": {"A02": "1"}}]}})
     mock_airpurifier_driver._client.get = AsyncMock(  # noqa: SLF001
         side_effect=[connection_response, state_response]
     )

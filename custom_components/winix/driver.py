@@ -1,11 +1,12 @@
 """The WinixDriver component."""
 
 import asyncio
+import json
+import re
 from enum import Enum, unique
 
 import aiohttp
-
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 
 from .const import (
     AC_MODE_AUTO,
@@ -51,6 +52,7 @@ from .const import (
     OFF_VALUE,
     ON_VALUE,
 )
+from .transport import read_limited
 
 # Modified from https://github.com/hfern/winix to support async operations
 
@@ -94,50 +96,70 @@ class WinixDriver:
         self, device_id: str, client: aiohttp.ClientSession, identity_id: str
     ) -> None:
         """Create an instance of WinixDriver."""
+        # IDs occupy individual path segments. Do not accept escapes or query strings.
+        if not all(
+            isinstance(part, str) and re.fullmatch(r"[a-zA-Z0-9_:-]{1,192}", part)
+            for part in (device_id, identity_id)
+        ):
+            raise ValueError("Invalid Winix identifier")
         self.device_id = device_id
         self._client = client
         self._identity_id = identity_id
 
-    async def _rpc_attr(self, attr: str, value: str) -> None:
-        """Make a raw API call with the given attribute code and value.
-
-        Attempt a retry after a delay if the first attempt fails with a 500 or 503 error.
-        """
-
-        LOGGER.debug("_rpc_attr attribute=%s, value=%s", attr, value)
-
-        for _ in range(2):
+    async def _request(
+        self, url: str, *, control: bool = False, connection: bool = False
+    ) -> dict | None:
+        """Keep locations and response bodies out of errors, including tracebacks."""
+        error = HomeAssistantError if control else WinixTransientError
+        for attempt in range(2):
             try:
                 response = await self._client.get(
-                    self.CTRL_URL.format(
-                        deviceid=self.device_id,
-                        identityid=self._identity_id,
-                        attribute=attr,
-                        value=value,
-                    ),
-                    headers=HEADERS,
+                    url, headers=HEADERS, timeout=10, allow_redirects=False
                 )
-                response.raise_for_status()
-                raw_resp = await response.text()
-                LOGGER.debug("_rpc_attr response=%s", raw_resp)
+                try:
+                    response.raise_for_status()
+                    if response.status in range(300, 400):
+                        raise error("Unexpected redirect from Winix")
+                    if control:
+                        return None
+                    data = json.loads(await read_limited(response))
+                    if not isinstance(data, dict) or not isinstance(
+                        data.get("headers", {}), dict
+                    ):
+                        raise error("Invalid response from Winix")
+                    return data
+                finally:
+                    response.release()
             except aiohttp.ClientResponseError as err:
-                # These responses are transient and may resolve on retry
-                if err.status in [500, 503]:
+                if err.status == 401 and not control:
+                    raise ConfigEntryAuthFailed("Sign in to Winix again") from None
+                if connection and err.status == 429:
+                    return None
+                if control and not attempt and err.status in (500, 503):
                     await asyncio.sleep(RETRY_DELAY)
                     continue
+                raise error(f"Failed to download data: HTTP {err.status}") from None
+            except TimeoutError:
+                raise error("Timeout communicating with Winix") from None
+            except (aiohttp.ClientError, ValueError, RecursionError, OSError):
+                raise error("Error communicating with Winix") from None
+        raise error("Winix request failed")
 
-                raise HomeAssistantError(
-                    f"Failed to download data: HTTP {err.status}"
-                ) from err
-
-            except aiohttp.ClientError as err:
-                raise HomeAssistantError(
-                    f"Error communicating with Winix: {err}"
-                ) from err
-            except TimeoutError as err:
-                raise HomeAssistantError("Timeout communicating with Winix") from err
-            else:
-                break
+    async def _rpc_attr(self, attr: str, value: str) -> None:
+        """Send only protocol attribute names and values."""
+        if not all(
+            re.fullmatch(r"[A-Za-z0-9_.-]{1,48}", str(part)) for part in (attr, value)
+        ):
+            raise HomeAssistantError("Invalid Winix control")
+        await self._request(
+            self.CTRL_URL.format(
+                deviceid=self.device_id,
+                identityid=self._identity_id,
+                attribute=attr,
+                value=value,
+            ),
+            control=True,
+        )
 
     async def control(self, category: str, state_key: str) -> None:
         """Control the device using semantic category/state names."""
@@ -147,116 +169,33 @@ class WinixDriver:
         )
 
     async def get_states(self) -> tuple[dict[str, str | int], dict[str, str], bool]:
-        """Get the device computed and raw states.
-
-        This raises HomeAssistantError on communication errors, but returns an empty dict if the response is successfully received but doesn't contain expected data.
-        This allows callers to handle missing data without crashing.
-        """
-
-        # pylint: disable=pointless-string-statement
-        """
-        {
-            'statusCode': 200,
-            'headers': {'resultCode': 'S100', 'resultMessage': 'device connected'},
-            'body': {'deviceId': '847207688172_38hfydh49n', 'connYn': 'Y', 'updateTime': 1795417595898, 'sessionId': 'd9143ecd-ece0-40fe-b657-0db41d1d88d7', 'utcDatetime': '2026-11-23 07:06:35.035', 'utcTimestamp': 1795417595, 'deviceGroup': 'Air01', 'modelId': 'C610_US'}
-        }
-        """
-
-        # A rate-limited connection check is inconclusive, so continue as if
-        # connected and try to fetch the latest device state.
-        assume_connected = False
-        try:
-            response = await self._client.get(
-                self.CONNECTION_STATE_URL.format(deviceid=self.device_id),
-                headers=HEADERS,
+        """Read status. HTTP 429 on the connection check is inconclusive."""
+        connection = await self._request(
+            self.CONNECTION_STATE_URL.format(deviceid=self.device_id), connection=True
+        )
+        if connection is not None:
+            body = connection.get("body")
+            connected = (
+                body.get(self.CONNECTION_STATE_KEY) if isinstance(body, dict) else None
             )
-            response.raise_for_status()
-            json = await response.json()
-        except aiohttp.ClientResponseError as err:
-            if err.status == 429:
-                LOGGER.debug(
-                    "Received 429 Too Many Requests, assuming device is connected"
-                )
-                assume_connected = True
-            else:
-                raise WinixTransientError(
-                    f"Failed to download connection status data: HTTP {err.status}"
-                ) from err
-        except aiohttp.ClientError as err:
-            raise WinixTransientError(f"Error communicating with Winix: {err}") from err
-        except TimeoutError as err:
-            raise WinixTransientError("Timeout communicating with Winix") from err
-
-        if not assume_connected:
-            connected_payload: str = ""
-
-            try:
-                LOGGER.debug(json)
-                connected_payload = json["body"].get(
-                    self.CONNECTION_STATE_KEY, ""
-                )  # body can be empty if device is unregistered
-            except Exception as err:  # pylint: disable=broad-except # noqa: BLE001
-                LOGGER.error(
-                    "Error parsing response json, received %s", json, exc_info=err
-                )
-                return {}, {}, False
-
             if (
-                not isinstance(connected_payload, str)
-                or connected_payload.lower() != self.CONNECTION_SUCCESS_VALUE
+                not isinstance(connected, str)
+                or connected.lower() != self.CONNECTION_SUCCESS_VALUE
             ):
                 return {}, {}, False
 
-        try:
-            response = await self._client.get(
-                self.STATE_URL.format(deviceid=self.device_id), headers=HEADERS
-            )
-            response.raise_for_status()
-            json = await response.json()
-        except aiohttp.ClientResponseError as err:
-            raise WinixTransientError(
-                f"Failed to download data: HTTP {err.status}"
-            ) from err
-        except aiohttp.ClientError as err:
-            raise WinixTransientError(f"Error communicating with Winix: {err}") from err
-        except TimeoutError as err:
-            raise WinixTransientError("Timeout communicating with Winix") from err
-
-        # pylint: disable=pointless-string-statement
-        """
-        {
-            'statusCode': 200,
-            'headers': {'resultCode': 'S100', 'resultMessage': ''},
-            'body': {
-                'deviceId': '847207352CE0_364yr8i989', 'totalCnt': 1,
-                'data': [
-                    {
-                        'apiNo': 'A210', 'apiGroup': '001', 'deviceGroup': 'Air01', 'modelId': 'C545',
-                        'attributes': {'A02': '0', 'A03': '01', 'A04': '01', 'A05': '01', 'A07': '0', 'A21': '1257', 'S07': '01', 'S08': '74', 'S14': '121'},
-                        'rssi': '-55', 'creationTime': 1673449200634, 'utcDatetime': '2023-01-11 15:00:00', 'utcTimestamp': 1673449200
-                    }
-                ]
-            }
-        }
-
-        Another sample from https://github.com/iprak/winix/issues/98
-        {'statusCode': 200, 'headers': {'resultCode': 'S100', 'resultMessage': 'no data'}, 'body': {}}
-        """
-
-        headers = json.get("headers", {})
+        result = await self._request(self.STATE_URL.format(deviceid=self.device_id))
+        headers = result.get("headers", {})
         if headers.get("resultMessage") == "no data":
             LOGGER.info("No data received")
             return {}, {}, True
 
         output = {}
-
         try:
-            LOGGER.debug(json)
-            payload = json["body"]["data"][0]["attributes"]
-        except Exception as err:  # pylint: disable=broad-except # noqa: BLE001
-            LOGGER.error("Error parsing response json, received %s", json, exc_info=err)
-
-            # Return empty object so that callers don't crash (#37)
+            payload = result["body"]["data"][0]["attributes"]
+        except (KeyError, IndexError, TypeError):
+            return {}, {}, True
+        if not isinstance(payload, dict):
             return {}, {}, True
 
         for payload_key, attribute in payload.items():
@@ -270,7 +209,7 @@ class WinixDriver:
                     elif attribute:
                         try:
                             output[category] = int(attribute)
-                        except ValueError:
+                        except (TypeError, ValueError, OverflowError):
                             continue
 
         return output, payload, True
@@ -441,43 +380,14 @@ class AirPurifierDriver(WinixDriver):
 
         This raises HomeAssistantError on communication errors
         """
-        try:
-            response = await self._client.get(
-                self.PARAM_URL.format(deviceid=self.device_id), headers=HEADERS
-            )
-            response.raise_for_status()
-            json = await response.json()
-        except aiohttp.ClientResponseError as err:
-            raise HomeAssistantError(
-                f"Failed to download data: HTTP {err.status}"
-            ) from err
-        except aiohttp.ClientError as err:
-            raise HomeAssistantError(f"Error communicating with Winix: {err}") from err
-        except TimeoutError as err:
-            raise HomeAssistantError("Timeout communicating with Winix") from err
-
-        # pylint: disable=pointless-string-statement
-        """
-        {
-            'statusCode': 200, 'headers': {'resultCode': 'S100', 'resultMessage': ''},
-            'body': {
-                'deviceId': '847207352CE0_364yr8i989', 'totalCnt': 1,
-                'data': [
-                    {
-                        'apiNo': 'A240', 'apiGroup': '004', 'modelId': 'C545', 'attributes': {'P01': '6480'}
-                    }
-                ]
-            }
-        }
-        """
-
-        headers = json.get("headers", {})
+        result = await self._request(self.PARAM_URL.format(deviceid=self.device_id))
+        headers = result.get("headers", {})
         if headers.get("resultMessage") == "no data":
             LOGGER.info("No filter life data received")
             return None
 
         try:
-            attributes = json["body"]["data"][0]["attributes"]
+            attributes = result["body"]["data"][0]["attributes"]
             if attributes:
                 return int(attributes["P01"])
         except Exception:  # pylint: disable=broad-except # noqa: BLE001

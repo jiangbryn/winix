@@ -3,12 +3,11 @@
 import asyncio
 from typing import Any
 
+import homeassistant.helpers.config_validation as cv
 import probatio
-
 from homeassistant.components.fan import ENTITY_ID_FORMAT, FanEntity, FanEntityFeature
 from homeassistant.const import ATTR_ENTITY_ID
 from homeassistant.core import HomeAssistant
-import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util.percentage import (
     ordered_list_item_to_percentage,
@@ -49,7 +48,6 @@ async def async_setup_entry(
     async def async_service_handler(service_call):
         """Service handler."""
         method = "async_" + service_call.service
-        LOGGER.debug("Service '%s' invoked", service_call.service)
 
         # The defined services do not accept any additional parameters
         params = {}
@@ -116,11 +114,6 @@ class WinixPurifier(WinixEntity, FanEntity):
     @property
     def is_on(self) -> bool:
         """Return true if switch is on."""
-        LOGGER.debug(
-            "Checking if device %s is on => %s",
-            self.device_wrapper.device_stub.alias,
-            self.device_wrapper.is_on,
-        )
         return self.device_wrapper.is_on
 
     @property

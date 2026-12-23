@@ -215,13 +215,6 @@ class WinixIntegerSensor(WinixSensor):
             )
 
         self._attribute_id = sensor_info.attr_id
-        LOGGER.debug(
-            "%s (%s): added sensor %s on attribute %s",
-            wrapper.device_stub.alias,
-            wrapper.device_stub.model_id,
-            sensor_info.key,
-            sensor_info.attr_id,
-        )
 
     @property
     def native_value(self) -> int | None:

@@ -1,16 +1,17 @@
 """Constants for the Winix component."""
 
-from enum import StrEnum, unique
 import logging
+from enum import StrEnum, unique
 from typing import Final
 
-__min_ha_version__ = "2026.9"
+__min_ha_version__ = "2026.12.2"
 
 LOGGER = logging.getLogger(__package__)
 
 WINIX_DOMAIN: Final = "winix"
 
 WINIX_NAME: Final = "Winix"
+REFRESH_TOKEN: Final = "refresh_token"
 WINIX_AUTH_RESPONSE: Final = "WinixAuthResponse"
 ATTR_AIRFLOW: Final = "airflow"
 ATTR_AIR_AQI: Final = "aqi"
@@ -48,7 +49,6 @@ ATTR_OPERATING_HOURS: Final = "operating_hours"
 SERVICE_PLASMAWAVE_ON: Final = "plasmawave_on"
 SERVICE_PLASMAWAVE_OFF: Final = "plasmawave_off"
 SERVICE_PLASMAWAVE_TOGGLE: Final = "plasmawave_toggle"
-SERVICE_REMOVE_STALE_ENTITIES: Final = "remove_stale_entities"
 FAN_SERVICES: Final = [
     SERVICE_PLASMAWAVE_ON,
     SERVICE_PLASMAWAVE_OFF,

@@ -1,3 +1,1 @@
-# Custom requirements
-pycryptodome==3.23.0
-winix==0.3.0
+# All runtime imports come from Home Assistant Core or this component.

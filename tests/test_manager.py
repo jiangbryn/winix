@@ -4,10 +4,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from custom_components.winix.driver import WinixTransientError
 from custom_components.winix.manager import WinixManager
-from homeassistant.helpers.update_coordinator import UpdateFailed
 
 
 async def test_update_continues_after_device_error() -> None:
@@ -28,14 +28,15 @@ async def test_update_continues_after_device_error() -> None:
     )
 
     with pytest.raises(
-        UpdateFailed, match="Transient error updating `Bedroom purifier`.*"
+        UpdateFailed, match="Transient error updating Winix devices"
     ) as err:
         await WinixManager._async_update_data(manager)  # noqa: SLF001
 
     failed_update.assert_awaited_once()
     subsequent_update.assert_awaited_once()
     manager.async_update_listeners.assert_called_once_with()
-    assert err.value.__cause__ is failed_update.side_effect
+    assert err.value.__cause__ is None
+    assert "Bedroom purifier" not in str(err.value)
     assert err.value.retry_after == 15
 
 
@@ -61,14 +62,15 @@ async def test_update_reports_first_of_duplicate_device_errors() -> None:
 
     with pytest.raises(
         UpdateFailed,
-        match="Transient error updating `Bedroom purifier`.*first unavailable.*",
+        match="Transient error updating Winix devices",
     ) as err:
         await WinixManager._async_update_data(manager)  # noqa: SLF001
 
     first_update.assert_awaited_once()
     second_update.assert_awaited_once()
     manager.async_update_listeners.assert_not_called()
-    assert err.value.__cause__ is first_update.side_effect
+    assert err.value.__cause__ is None
+    assert "Bedroom purifier" not in str(err.value)
 
 
 async def test_partial_success_followed_by_second_failure() -> None:

@@ -5,15 +5,14 @@ from unittest.mock import patch
 
 import aiohttp
 import pytest
-from pytest_homeassistant.test_util.aiohttp import AiohttpClientMocker
-
-from custom_components.winix.const import WINIX_DOMAIN
-from custom_components.winix.helpers import WinixException
-from custom_components.winix.stub import MyWinixDeviceStub
 from homeassistant.components.sensor import DOMAIN as SENSOR_DOMAIN
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
+from pytest_homeassistant.test_util.aiohttp import AiohttpClientMocker
+
+from custom_components.winix.const import WINIX_DOMAIN
+from custom_components.winix.stub import MyWinixDeviceStub
 
 from .common import config_entry, init_integration  # noqa: TID251
 
@@ -21,13 +20,13 @@ UPPERCASE_MAC = "847207352CE0"
 
 
 @pytest.mark.usefixtures("enable_custom_integrations")
-async def test_deprecated_sensors_removed_for_uppercase_mac(
+async def test_registry_is_preserved_for_uppercase_mac(
     hass: HomeAssistant,
     device_stub: MyWinixDeviceStub,
     device_data,
     aioclient_mock: AiohttpClientMocker,
 ) -> None:
-    """Deprecated sensors are removed when the API reports an uppercase MAC."""
+    """Existing registry entries are preserved when the API reports an uppercase MAC."""
 
     device_stub = dataclasses.replace(device_stub, mac=UPPERCASE_MAC)
     entity_registry = er.async_get(hass)
@@ -45,30 +44,19 @@ async def test_deprecated_sensors_removed_for_uppercase_mac(
     for unique_id in unique_ids:
         assert (
             entity_registry.async_get_entity_id(SENSOR_DOMAIN, WINIX_DOMAIN, unique_id)
-            is None
+            is not None
         )
 
 
 @pytest.mark.usefixtures("enable_custom_integrations")
 @pytest.mark.parametrize("error", [TimeoutError(), aiohttp.ClientError()])
-@pytest.mark.parametrize(
-    "previous_errors",
-    [[], [WinixException({"message": "multi login", "result_code": "900"})]],
-    ids=["first_attempt", "after_login"],
-)
 async def test_setup_retries_on_network_error(
-    hass: HomeAssistant, previous_errors: list[Exception], error: Exception
+    hass: HomeAssistant, error: Exception
 ) -> None:
-    """Network errors while getting the devices leave the entry to be retried."""
-
+    """Temporary errors do not prompt for a password or retain old credentials."""
     entry = config_entry(hass)
-    with (
-        patch(
-            "custom_components.winix.WinixManager.prepare_devices_wrappers",
-            side_effect=[*previous_errors, error],
-        ),
-        patch("custom_components.winix.Helpers.login"),
-    ):
+    with patch("custom_components.winix.Helpers.refresh", side_effect=error):
         await hass.config_entries.async_setup(entry.entry_id)
-
     assert entry.state is ConfigEntryState.SETUP_RETRY
+    assert entry.version == 2
+    assert entry.data == {"username": "username", "refresh_token": "refresh_token"}

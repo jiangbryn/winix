@@ -1,18 +1,35 @@
+# Winix for Home Assistant · hardened fork
 
-![GitHub Release](https://img.shields.io/github/v/release/iprak/winix)
-[![License](https://img.shields.io/packagist/l/phplicengine/bitly)](https://packagist.org/packages/phplicengine/bitly)
-<a href="https://buymeacoffee.com/leolite1q" target="_blank"><img src="https://www.buymeacoffee.com/assets/img/custom_images/orange_img.png" height="20px"></a>
+**Experimental build 2.0.6-hardened.1** based on [iprak/winix v2.0.5](https://github.com/iprak/winix/commit/9ac72cba1de894c860f8dfbbd6c8ca55767b345b). This branch targets Home Assistant Core 2026.12.2 or later. The upstream device reports below describe upstream compatibility. Live sign-in and physical controls for this build still need verification.
 
-## Summary
+## What changed
+
+- Home Assistant no longer installs additional Python packages for this component. Runtime imports use Core's existing libraries and a [fixed subset of pycognito](custom_components/winix/THIRD_PARTY.md). The maintainer must review upstream fixes and update the copied code manually.
+- The entry stores a username and a sensitive refresh token. Sign-in uses the Winix US Cognito client. At setup the integration requests temporary credentials, looks up the account subject with GetUser, and registers a Winix session. A rejected session can prompt for sign-in again. Sign-in challenges other than the password verifier are unsupported.
+- Requests have timeouts and do not follow redirects. The integration bounds response reads, validates identifier segments and omits raw cloud errors, bodies, URLs and account identifiers from its own logs. Avoid sharing HTTP debug traces or backups.
+- The component no longer purges devices or exposes a registry cleanup action. An unavailable entity may later recover.
+
+## Installation and rollback
+
+Use a reviewed commit of the hardened branch. Compare the full contents of `custom_components/winix` with the trusted copy of [component.sha256](component.sha256), including the list of paths. A checksum downloaded alongside a modified build provides no independent assurance. A moving branch or an upstream Marketplace update can replace reviewed code.
+
+Keep a protected backup before switching. This fork uses the same `winix` domain as upstream. Install just one copy. Replace the component directory in full, keeping all license notices. After restarting Core, add Winix or reauthenticate through the Home Assistant UI. A separate Winix account with only shared devices reduces account exposure.
+
+Loading a v1 entry migrates it to schema v2 and drops the stored password and short-lived tokens. Earlier backups may still contain them. To return to upstream, restore the matching pre-migration component and config from a protected backup or remove and recreate the entry using the UI. Never edit Home Assistant's storage files by hand.
+
+The integration remains cloud-dependent and runs inside Core. It has the same process permissions as other custom integrations. This fork does not isolate Home Assistant or control Core's own dependency updates.
+
+## Development checks
+
+Use an isolated Python 3.14 environment with `pytest-homeassistant==2026.12.2` and the matching [Core package constraints](https://github.com/home-assistant/core/blob/2026.12.2/homeassistant/package_constraints.txt). Run `python -m pytest -q` from the project root. The tests use synthetic credentials and simulated network responses. Do not provide real accounts.
+
+## Upstream device notes
+
 
 A custom component to interact with Winix air purifiers, dehumidifiers, and air conditioners.
 
 Air purifiers: confirmed on [C545](https://www.winixamerica.com/product/certified-refurbished-c545-air-purifier/), [C610](https://www.winixamerica.com/product/c610/), and [Tower Prime APRM833-JWK](https://www.winix.com/product/1211); reported to work on [AM90](https://www.winixamerica.com/product/am90/), [HR1000](https://www.amazon.com/Winix-HR1000-5-Stage-Enabled-Cleaner/dp/B01FWS0HSY), [C909](https://www.costco.com/winix-c909-4-stage-air-purifier-with-wi-fi-%2526-plasmawave-technology.product.100842491.html), [T800](https://winixeurope.eu/air-purifiers/winix-t800-wifi/), [T810](https://www.winixamerica.com/product/t810/), [5510](http://winixamerica.com/product/5510/), [5520](http://winixamerica.com/product/5520/), [9800](https://www.winixamerica.com/product/9800/), [T500](https://www.winixamerica.com/product/t500/)…
 Dehumidifiers: confirmed on [DXWE210](https://www.winix.com/product/1689) (Korean page). Other models in the `DXW*21*` family are likely compatible.
-
-## Installation
-
-This can be installed by copying all the files from `custom_components/winix/` to `<config directory>/custom_components/winix/`. Next add Winix integration from `Add Integration` and use your credentials from Winix mobile app.
 
 ### Air Purifier
 
@@ -44,8 +61,7 @@ The table lists the sensors in each model's profile. A sensor is only created wh
 
 - The fan entity supports speed and preset modes.
 - The `Child Lock` switch toggles the device's child lock, exposed only on devices that report support for the feature.
-- The integration registers four custom services: `winix.plasmawave_off`, `winix.plasmawave_on`, `winix.plasmawave_toggle`, and `winix.remove_stale_entities`. Standard Home Assistant fan controls are also available.
-  - `winix.remove_stale_entities` removes unavailable Winix entities and their associated devices from Home Assistant's registries.
+- Available custom services include `winix.plasmawave_off`, `winix.plasmawave_on` and `winix.plasmawave_toggle`.
 - If the device supports brightness adjustment, a selection entity is available. The brightness level can only be adjusted while the purifier is running.
 
 

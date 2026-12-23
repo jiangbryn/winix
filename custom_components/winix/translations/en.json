@@ -8,12 +8,25 @@
         },
         "description": "Configure the Winix integration by signing in with your mobile app credentials.",
         "title": "Winix"
+      },
+      "reauth_confirm": {
+        "title": "Sign in to Winix again",
+        "description": "Enter the password for {username}. Home Assistant will keep a refresh token.",
+        "data": {
+          "password": "Password"
+        }
       }
     },
     "error": {
       "invalid_auth": "The entered password is invalid.",
       "invalid_user": "The username is invalid. Make sure it's the same one registered with the mobile app and that the capitalization matches.",
-      "unknown": "Unexpected error"
+      "unknown": "Unexpected error",
+      "cannot_connect": "Unable to reach Winix. Please try again."
+    },
+    "abort": {
+      "already_configured": "This account is already configured.",
+      "reauth_successful": "Signed in successfully.",
+      "unknown": "Please reconfigure Winix."
     }
   },
   "entity": {

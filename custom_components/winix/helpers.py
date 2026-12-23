@@ -1,52 +1,139 @@
-"""Winix integration helpers."""
+"""Winix cloud operations. Do not log response bodies or endpoint paths."""
 
-from collections.abc import Mapping
-from http import HTTPStatus
 import json
+from binascii import crc32
+from dataclasses import dataclass
 from typing import Any
 
 import aiohttp
-import boto3
-from botocore import UNSIGNED
-from botocore.client import Config
-from Crypto.Cipher import AES
-from Crypto.Util.Padding import pad, unpad
-import requests
-from winix import WinixAccount, auth
-
+from cryptography.hazmat.primitives import padding
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .const import DEFAULT_POST_TIMEOUT, LOGGER, WINIX_DOMAIN
+from ._cognito import AWSSRP
+from .const import DEFAULT_POST_TIMEOUT
 from .stub import MyWinixDeviceStub
+from .transport import read_limited
 
-# Winix rotated their Cognito app client on 2026-04-16. The old client ID
-# (14og512b9u20b8vrdm55d8empi) is dead. Patch the pip package constants before
-# any auth calls are made. The new client has no client secret.
-auth.COGNITO_APP_CLIENT_ID = "5rjk59c5tt7k9g8gpj0vd2qfg9"
-auth.COGNITO_CLIENT_SECRET_KEY = None
-
+# Same public mobile client and US region as upstream v2.0.5.
+_COGNITO_APP_CLIENT_ID = "5rjk59c5tt7k9g8gpj0vd2qfg9"
 _COGNITO_IDENTITY_POOL_ID = "us-east-1:84008e15-d6af-4698-8646-66d05c1abe8b"
 _COGNITO_USER_POOL_ID = "us-east-1_Ofd50EosD"
 
-# Both Cognito services are public endpoints — no AWS credentials required.
-_UNSIGNED_CONFIG = Config(signature_version=UNSIGNED)
-_COGNITO_IDP_CLIENT = boto3.client(
-    "cognito-idp", config=_UNSIGNED_CONFIG, region_name="us-east-1"
-)
-_COGNITO_IDENTITY_CLIENT = boto3.client(
-    "cognito-identity", config=_UNSIGNED_CONFIG, region_name="us-east-1"
-)
-
-HEADERS = {
+_IDP = "https://cognito-idp.us-east-1.amazonaws.com/"
+_IDENTITY = "https://cognito-identity.us-east-1.amazonaws.com/"
+_MOBILE = "https://us.mobile.winix-iot.com/"
+_MOBILE_HEADERS = {
     "Content-Type": "application/octet-stream",
     "Accept": "application/octet-stream",
     "User-Agent": "Dart/3.11 (dart:io)",
 }
+_AUTH_ERRORS = frozenset(
+    {"NotAuthorizedException", "UserNotFoundException", "400", "900"}
+)
+
+
+class WinixException(HomeAssistantError):
+    """Expose only known codes. Cloud error messages may contain personal data."""
+
+    def __init__(self, code: str = "") -> None:
+        self.result_code = code if code in _AUTH_ERRORS else ""
+        super().__init__(
+            "Winix authentication failed"
+            if self.result_code
+            else "Winix request failed"
+        )
+
+
+@dataclass(frozen=True, repr=False)
+class Session:
+    """Ephemeral credentials for discovery, never serialized into config entries."""
+
+    access_token: str
+    uuid: str
+    identity_id: str
+
+
+def _required(data: dict, key: str) -> str:
+    value = data.get(key)
+    if not isinstance(value, str) or not value:
+        raise WinixException()
+    return value
+
+
+def _device_uuid(subject: str) -> str:
+    """Keep the mobile identifier compatible with hfern/winixctl."""
+    raw = subject.encode()
+    first = crc32(b"github.com/hfern/winixctl" + raw)
+    second = crc32(b"HGF" + raw)
+    return f"{first:08x}{second:08x}"
+
+
+async def _post(
+    client: aiohttp.ClientSession, url: str, headers: dict, data: bytes
+) -> tuple[int, bytes]:
+    """Send credentials only to the chosen endpoint. Never follow a redirect."""
+    try:
+        async with client.post(
+            url,
+            data=data,
+            headers=headers,
+            allow_redirects=False,
+            timeout=aiohttp.ClientTimeout(total=DEFAULT_POST_TIMEOUT),
+        ) as response:
+            if 300 <= response.status < 400:
+                raise WinixException()
+            return response.status, await read_limited(response)
+    except (aiohttp.ClientError, TimeoutError, OSError, ValueError):
+        raise WinixException() from None
+
+
+def _object(body: bytes) -> dict:
+    try:
+        value = json.loads(body)
+    except (ValueError, RecursionError):
+        raise WinixException() from None
+    if not isinstance(value, dict):
+        raise WinixException()
+    return value
+
+
+async def _cognito(
+    client: aiohttp.ClientSession, operation: str, **fields: Any
+) -> dict:
+    """Call the two public AWS JSON 1.1 services without host AWS credentials."""
+    if operation == "GetId":
+        url, service = _IDENTITY, "AWSCognitoIdentityService"
+    else:
+        url, service = _IDP, "AWSCognitoIdentityProviderService"
+    status, body = await _post(
+        client,
+        url,
+        {
+            "Content-Type": "application/x-amz-json-1.1",
+            "X-Amz-Target": f"{service}.{operation}",
+        },
+        json.dumps(fields).encode(),
+    )
+    result = _object(body)
+    if status != 200:
+        raise WinixException(str(result.get("__type", "")).split("#")[-1])
+    return result
+
+
+def _tokens(result: dict) -> dict:
+    tokens = result.get("AuthenticationResult")
+    if not isinstance(tokens, dict):
+        raise WinixException(
+            "NotAuthorizedException" if result.get("ChallengeName") else ""
+        )
+    return tokens
 
 
 class Helpers:
-    """Utility helper class."""
+    """Utility functions for the Winix mobile protocol."""
 
     # Key and IV used by the Winix mobile app for AES-256-CBC encryption/decryption.
     # See https://github.com/regaw-leinad/winix-api/blob/main/src/account/winix-crypto.ts
@@ -64,407 +151,166 @@ class Helpers:
     }
 
     @staticmethod
-    def json_loads(text: str) -> dict[str, Any]:
-        """Safely load JSON from a string and return a dictionary."""
+    def encrypt(payload: dict[str, Any]) -> bytes:
+        """Encode an upstream mobile request with Core's cryptography package."""
+        padder = padding.PKCS7(algorithms.AES.block_size).padder()
+        data = padder.update(json.dumps(payload).encode()) + padder.finalize()
+        encryptor = Cipher(
+            algorithms.AES(Helpers._AES_KEY), modes.CBC(Helpers._AES_IV)
+        ).encryptor()
+        return encryptor.update(data) + encryptor.finalize()
+
+    @staticmethod
+    def decrypt(ciphertext: bytes) -> bytes:
+        """Decode an upstream mobile response."""
         try:
-            return json.loads(text)
-        except json.JSONDecodeError:
-            return {}
+            decryptor = Cipher(
+                algorithms.AES(Helpers._AES_KEY), modes.CBC(Helpers._AES_IV)
+            ).decryptor()
+            padded = decryptor.update(ciphertext) + decryptor.finalize()
+            unpadder = padding.PKCS7(algorithms.AES.block_size).unpadder()
+            return unpadder.update(padded) + unpadder.finalize()
+        except ValueError:
+            raise WinixException() from None
 
     @staticmethod
-    def encrypt(payload: dict[str, Any]) -> str:
-        """AES-256-CBC encrypt the payload and return the ciphertext as a string."""
-        payload_text = json.dumps(payload)
-        plaintext = payload_text.encode("utf-8")
-
-        padded_plaintext = pad(plaintext, AES.block_size)
-
-        cipher = AES.new(Helpers._AES_KEY, AES.MODE_CBC, Helpers._AES_IV)
-        return cipher.encrypt(padded_plaintext)
+    async def async_login(hass: HomeAssistant, username: str, password: str) -> str:
+        """Perform an interactive login and return only the renewable credential."""
+        client = async_get_clientsession(hass)
+        try:
+            login = await hass.async_add_executor_job(
+                AWSSRP,
+                username,
+                password,
+                _COGNITO_USER_POOL_ID,
+                _COGNITO_APP_CLIENT_ID,
+            )
+            params = login.get_auth_params()
+            initial = await _cognito(
+                client,
+                "InitiateAuth",
+                ClientId=_COGNITO_APP_CLIENT_ID,
+                AuthFlow="USER_SRP_AUTH",
+                AuthParameters=params,
+            )
+            if initial.get("ChallengeName") != "PASSWORD_VERIFIER":
+                raise WinixException("NotAuthorizedException")
+            answer = await hass.async_add_executor_job(
+                login.process_challenge, initial["ChallengeParameters"], params
+            )
+            reply = await _cognito(
+                client,
+                "RespondToAuthChallenge",
+                ClientId=_COGNITO_APP_CLIENT_ID,
+                ChallengeName="PASSWORD_VERIFIER",
+                ChallengeResponses=answer,
+                **({"Session": initial["Session"]} if "Session" in initial else {}),
+            )
+            return _required(_tokens(reply), "RefreshToken")
+        except WinixException:
+            raise
+        except (
+            ValueError,
+            KeyError,
+            TypeError,
+            AttributeError,
+            OverflowError,
+            RuntimeError,
+        ):
+            raise WinixException() from None
 
     @staticmethod
-    def decrypt(ciphertext: bytes) -> str:
-        """AES-256-CBC decrypt the ciphertext and return the plaintext as a string."""
-
-        cipher = AES.new(Helpers._AES_KEY, AES.MODE_CBC, Helpers._AES_IV)
-        decrypted_padded_plaintext = cipher.decrypt(ciphertext)
-
-        # Decrypt the data
-        return unpad(decrypted_padded_plaintext, AES.block_size)
-
-    @staticmethod
-    def send_notification(
-        hass: HomeAssistant, notification_id: str, title: str, message: str
-    ) -> None:
-        """Display a persistent notification."""
-        hass.async_create_task(
-            hass.services.async_call(
-                domain="persistent_notification",
-                service="create",
-                service_data={
-                    "title": title,
-                    "message": message,
-                    "notification_id": f"{WINIX_DOMAIN}.{notification_id}",
-                },
+    async def refresh(client: aiohttp.ClientSession, token: str) -> dict:
+        """Exchange a refresh token at setup. Never fall back to a stored password."""
+        return _tokens(
+            await _cognito(
+                client,
+                "InitiateAuth",
+                ClientId=_COGNITO_APP_CLIENT_ID,
+                AuthFlow="REFRESH_TOKEN_AUTH",
+                AuthParameters={"REFRESH_TOKEN": token},
             )
         )
 
     @staticmethod
-    async def async_login(
-        hass: HomeAssistant, username: str, password: str
-    ) -> auth.WinixAuthResponse:
-        """Log in asynchronously."""
-
-        return await hass.async_add_executor_job(Helpers.login, username, password)
-
-    @staticmethod
-    def login(username: str, password: str) -> auth.WinixAuthResponse:
-        """Log in synchronously."""
-
-        try:
-            response = auth.login(username, password)
-        except Exception as err:  # pylint: disable=broad-except
-            raise WinixException.from_aws_exception(err) from err
-
-        access_token = response.access_token
-        uuid = WinixAccount(access_token).get_uuid()
-        identity_id = Helpers.get_identity_id_sync(response.id_token)
-
-        try:
-            # v1.5.7 session establishment order:
-            # registerUser (needs identityId) → init → checkAccessToken (needs identityId)
-            Helpers._register_user(access_token, uuid, username, identity_id)
-            Helpers._init(access_token, uuid)
-            Helpers._check_access_token(access_token, uuid, identity_id)
-        except Exception as err:  # pylint: disable=broad-except
-            raise WinixException.from_winix_exception(err) from err
-
-        return response
-
-    @staticmethod
-    async def async_refresh_auth(
-        hass: HomeAssistant, response: auth.WinixAuthResponse
-    ) -> auth.WinixAuthResponse:
-        """Refresh authentication.
-
-        Raises WinixException.
-        """
-
-        def _refresh(response: auth.WinixAuthResponse) -> auth.WinixAuthResponse:
-            LOGGER.debug("Attempting re-authentication")
-
-            # Use boto3 directly — auth.refresh() calls WarrantLite.get_secret_hash()
-            # which breaks with client_secret=None (new public client has no secret).
-            # New public client has no secret — no SECRET_HASH in refresh params.
-            try:
-                resp = _COGNITO_IDP_CLIENT.initiate_auth(
-                    ClientId=auth.COGNITO_APP_CLIENT_ID,
-                    AuthFlow="REFRESH_TOKEN",
-                    AuthParameters={"REFRESH_TOKEN": response.refresh_token},
-                )
-            except Exception as err:  # pylint: disable=broad-except
-                raise WinixException.from_aws_exception(err) from err
-
-            result = resp["AuthenticationResult"]
-            new_response = auth.WinixAuthResponse(
-                user_id=response.user_id,
-                access_token=result["AccessToken"],
-                refresh_token=response.refresh_token,
-                id_token=result["IdToken"],
-            )
-
-            uuid = WinixAccount(new_response.access_token).get_uuid()
-            identity_id = Helpers.get_identity_id_sync(new_response.id_token)
-            LOGGER.debug("Re-establishing session after token refresh")
-
-            try:
-                Helpers._register_user(
-                    new_response.access_token, uuid, response.user_id, identity_id
-                )
-                Helpers._init(new_response.access_token, uuid)
-                Helpers._check_access_token(
-                    new_response.access_token, uuid, identity_id
-                )
-            except Exception as err:  # pylint: disable=broad-except
-                raise WinixException.from_winix_exception(err) from err
-
-            LOGGER.debug("Re-authentication successful")
-            return new_response
-
-        return await hass.async_add_executor_job(_refresh, response)
-
-    @staticmethod
-    def _build_mobile_app_payload(
-        access_token: str, uuid: str, **kwargs
-    ) -> dict[str, str]:
-        """Build a payload that matches the current mobile app metadata."""
-
-        return {
-            "accessToken": access_token,
-            "uuid": uuid,
-            **Helpers._MOBILE_APP_METADATA,
-            **kwargs,
-        }
-
-    @staticmethod
-    def get_identity_id_sync(id_token: str) -> str:
-        """Get the Cognito Identity ID synchronously (for use in executor threads).
-
-        The CTRL_URL requires the user's identityId from the Cognito Identity Pool
-        instead of the old hardcoded 'A211' path segment. Uses boto3 so the AWS
-        JSON protocol headers are handled correctly.
-
-        Raises WinixException.
-        """
-        login_key = f"cognito-idp.us-east-1.amazonaws.com/{_COGNITO_USER_POOL_ID}"
-
-        try:
-            response = _COGNITO_IDENTITY_CLIENT.get_id(
-                IdentityPoolId=_COGNITO_IDENTITY_POOL_ID,
-                Logins={login_key: id_token},
-            )
-        except Exception as err:  # pylint: disable=broad-except
-            # Map NotAuthorizedException (expired id_token) to result_code so
-            # callers can trigger re-auth rather than failing permanently.
-            code = (
-                "NotAuthorizedException" if "NotAuthorizedException" in str(err) else ""
-            )
-            raise WinixException(
-                {
-                    "message": f"Failed to get Cognito Identity ID: {err}",
-                    "result_code": code,
-                }
-            ) from err
-
-        identity_id = response.get("IdentityId")
-        if not identity_id:
-            raise WinixException(
-                {"message": "Cognito Identity ID missing from response."}
-            )
-
-        LOGGER.debug("Got Cognito identityId: %s", identity_id)
-        return identity_id
-
-    @staticmethod
-    def _init(access_token: str, uuid: str) -> None:
-        """Call the Winix /init endpoint. Required as of v1.5.7 between registerUser and checkAccessToken.
-
-        Raises WinixException.
-        """
-
-        resp = requests.post(
-            "https://us.mobile.winix-iot.com/init",
-            headers=HEADERS,
-            data=Helpers.encrypt(
-                {
-                    "accessToken": access_token,
-                    "uuid": uuid,
-                    "region": "US",
-                }
+    async def open_session(
+        client: aiohttp.ClientSession, username: str, tokens: dict
+    ) -> Session:
+        """Look up the authenticated subject and establish the Winix mobile session."""
+        access = _required(tokens, "AccessToken")
+        identity_token = _required(tokens, "IdToken")
+        profile = await _cognito(client, "GetUser", AccessToken=access)
+        attributes = profile.get("UserAttributes")
+        if not isinstance(attributes, list):
+            raise WinixException()
+        subject = next(
+            (
+                _required(attr, "Value")
+                for attr in attributes
+                if isinstance(attr, dict) and attr.get("Name") == "sub"
             ),
-            timeout=DEFAULT_POST_TIMEOUT,
+            None,
         )
-
-        binary_data = resp.content
-        response_json_text = Helpers.decrypt(binary_data)
-        response_json = Helpers.json_loads(response_json_text)
-
-        if resp.status_code != HTTPStatus.OK:
-            response_json["message"] = (
-                f"Error while performing RPC init ({resp.status_code})"
-            )
-            raise WinixException(response_json)
+        if not subject:
+            raise WinixException()
+        uuid = _device_uuid(subject)
+        identity = await _cognito(
+            client,
+            "GetId",
+            IdentityPoolId=_COGNITO_IDENTITY_POOL_ID,
+            Logins={
+                f"cognito-idp.us-east-1.amazonaws.com/{_COGNITO_USER_POOL_ID}": identity_token
+            },
+        )
+        identity_id = _required(identity, "IdentityId")
+        base = {"accessToken": access, "uuid": uuid}
+        mobile = {**base, **Helpers._MOBILE_APP_METADATA, "identityId": identity_id}
+        await Helpers._mobile(client, "registerUser", {**mobile, "email": username})
+        await Helpers._mobile(client, "init", {**base, "region": "US"})
+        await Helpers._mobile(client, "checkAccessToken", mobile)
+        return Session(access, uuid, identity_id)
 
     @staticmethod
-    def _check_access_token(access_token: str, uuid: str, identity_id: str) -> None:
-        """Validate the access token with Winix cloud using current app metadata.
-
-        Raises WinixException.
-        """
-
-        resp = requests.post(
-            "https://us.mobile.winix-iot.com/checkAccessToken",
-            headers=HEADERS,
-            data=Helpers.encrypt(
-                Helpers._build_mobile_app_payload(
-                    access_token, uuid, identityId=identity_id
-                )
-            ),
-            timeout=DEFAULT_POST_TIMEOUT,
+    async def _mobile(
+        client: aiohttp.ClientSession, method: str, payload: dict
+    ) -> dict:
+        status, body = await _post(
+            client, _MOBILE + method, _MOBILE_HEADERS, Helpers.encrypt(payload)
         )
-
-        binary_data = resp.content
-        response_json_text = Helpers.decrypt(binary_data)
-        response_json = Helpers.json_loads(response_json_text)
-
-        if resp.status_code != HTTPStatus.OK:
-            response_json["message"] = (
-                f"Error while performing RPC checkAccessToken ({resp.status_code})"
-            )
-            raise WinixException(response_json)
-
-    @staticmethod
-    def _register_user(
-        access_token: str, uuid: str, email: str, identity_id: str
-    ) -> None:
-        """Register the generated mobile identity with the Winix backend.
-
-        Raises WinixException.
-        """
-
-        resp = requests.post(
-            "https://us.mobile.winix-iot.com/registerUser",
-            headers=HEADERS,
-            data=Helpers.encrypt(
-                Helpers._build_mobile_app_payload(
-                    access_token, uuid, email=email, identityId=identity_id
-                )
-            ),
-            timeout=DEFAULT_POST_TIMEOUT,
-        )
-
-        binary_data = resp.content
-        response_json_text = Helpers.decrypt(binary_data)
-        response_json = Helpers.json_loads(response_json_text)
-
-        if resp.status_code != HTTPStatus.OK:
-            response_json["message"] = (
-                f"Error while performing RPC registerUser ({resp.status_code})"
-            )
-            raise WinixException(response_json)
+        if status in (401, 403):
+            raise WinixException("NotAuthorizedException")
+        data = _object(Helpers.decrypt(body))
+        code = str(data.get("resultCode", ""))
+        if status != 200 or code in _AUTH_ERRORS:
+            raise WinixException(code)
+        return data
 
     @staticmethod
     async def get_device_stubs(
-        client: aiohttp.ClientSession, access_token: str, uuid: str
+        client: aiohttp.ClientSession, session: Session
     ) -> list[MyWinixDeviceStub]:
-        """Get device list.
-
-        Raises WinixException.
-        """
-
-        # Modified from https://github.com/hfern/winix to support additional attributes.
-
-        # com.google.gson.k kVar = new com.google.gson.k();
-        # kVar.p("accessToken", deviceMainActivity2.f2938o);
-        # kVar.p("uuid", Common.w(deviceMainActivity2.f2934k));
-        # new com.winix.smartiot.util.o0(deviceMainActivity2.f2934k, "https://us.mobile.winix-iot.com/getDeviceInfoList", kVar).a(new TypeToken<g4.v>() {
-        #  // from class: com.winix.smartiot.activity.DeviceMainActivity.9
-        # }, new com.winix.smartiot.activity.d(deviceMainActivity2, 4));
-
-        resp = await client.post(
-            "https://us.mobile.winix-iot.com/getDeviceInfoList",
-            headers=HEADERS,
-            data=Helpers.encrypt(
-                {
-                    "accessToken": access_token,
-                    "uuid": uuid,
-                }
-            ),
-            timeout=DEFAULT_POST_TIMEOUT,
+        """List devices for this authenticated account."""
+        response = await Helpers._mobile(
+            client,
+            "getDeviceInfoList",
+            {"accessToken": session.access_token, "uuid": session.uuid},
         )
-
-        binary_data = await resp.read()
-
-        if resp.status != HTTPStatus.OK:
-            # Safely decrypt binary_data, generic errors might not be encrypted
-            try:
-                err_text = Helpers.decrypt(binary_data)
-                err_data = Helpers.json_loads(err_text)
-            except Exception:  # noqa: BLE001
-                err_data = {}
-
-            result_code = err_data.get("resultCode")
-            result_message = err_data.get("resultMessage")
-
-            raise WinixException(
-                {
-                    "message": f"Failed to get device list (code-{result_code}). {result_message}.",
-                    "result_code": result_code,
-                    "result_message": result_message,
-                }
-            )
-
-        response_json_text = Helpers.decrypt(binary_data)
-        response_json = Helpers.json_loads(response_json_text)
-
+        devices = response.get("deviceInfoList")
+        if not isinstance(devices, list) or not all(
+            isinstance(item, dict) for item in devices
+        ):
+            raise WinixException()
         return [
             MyWinixDeviceStub(
-                id=item.get("deviceId"),
-                mac=item.get("mac"),
+                id=_required(item, "deviceId"),
+                mac=_required(item, "mac"),
                 alias=item.get("deviceAlias"),
                 location_code=item.get("deviceLocCode"),
                 filter_replace_date=item.get("filterReplaceDate"),
                 model=item.get("modelName"),
                 model_id=item.get("modelId"),
                 sw_version=item.get("mcuVer"),
-                product_group=item.get("productGroup"),
+                product_group=_required(item, "productGroup"),
             )
-            for item in response_json["deviceInfoList"]
+            for item in devices
         ]
-
-
-class WinixException(HomeAssistantError):
-    """Winix related operation exception."""
-
-    result_code: str = ""
-    """Error code."""
-    result_message: str = ""
-    """Error code message."""
-
-    def __init__(self, values: dict) -> None:
-        """Create instance of WinixException."""
-
-        if values:
-            super().__init__(values.get("message", "Unknown error"))
-            self.result_code: str = values.get("result_code", "")
-            self.result_message: str = values.get("result_message", "")
-        else:
-            super().__init__("Unknown error")
-
-    @staticmethod
-    def from_winix_exception(err: Exception) -> WinixException:
-        """Build exception for Winix library operation."""
-        return WinixException(WinixException.parse_winix_exception(err))
-
-    @staticmethod
-    def from_aws_exception(err: Exception) -> WinixException:
-        """Build exception for AWS operation."""
-        return WinixException(WinixException.parse_aws_exception(err))
-
-    @staticmethod
-    def parse_winix_exception(err: Exception) -> Mapping[str, str]:
-        """Parse Winix library exception message."""
-
-        message = str(err)
-        if message.find(":") == -1:
-            return {"message": message}
-
-        pcs = message.partition(":")
-        if pcs[0].rfind("(") == -1:
-            return {"message": message}
-
-        pcs2 = pcs[0].rpartition("(")
-        return {
-            "message": message,
-            "result_code": pcs2[2].rstrip(")"),
-            "result_message": pcs[2],
-        }
-
-    @staticmethod
-    def parse_aws_exception(err: Exception) -> Mapping[str, str]:
-        """Parse AWS operation exception."""
-        message = str(err)
-
-        # https://stackoverflow.com/questions/60703127/how-to-catch-botocore-errorfactory-usernotfoundexception
-        try:
-            response = err.response
-            if response:
-                return {
-                    "message": message,
-                    "result_code": response.get("Error", {}).get("Code"),
-                }
-
-        except AttributeError:
-            return {"message": message}
-        else:
-            return None

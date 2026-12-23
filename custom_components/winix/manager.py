@@ -2,8 +2,6 @@
 
 from datetime import datetime, timedelta
 
-from winix import WinixAccount, auth
-
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HassJob, HomeAssistant
 from homeassistant.helpers.entity import DeviceInfo
@@ -17,7 +15,7 @@ from homeassistant.helpers.update_coordinator import (
 from .const import LOGGER, WINIX_DOMAIN
 from .device_wrapper import WinixDeviceWrapper
 from .driver import WinixTransientError
-from .helpers import Helpers
+from .helpers import Helpers, Session
 from .model import ModelsInfo
 
 RETRY_INTERVAL_SECONDS = 15
@@ -30,7 +28,9 @@ class WinixEntity(CoordinatorEntity):
     _attr_has_entity_name = True
     _attr_attribution = "Data provided by Winix"
 
-    def __init__(self, wrapper: WinixDeviceWrapper, coordinator: WinixManager) -> None:
+    def __init__(
+        self, wrapper: WinixDeviceWrapper, coordinator: "WinixManager"
+    ) -> None:
         """Initialize the Winix entity."""
         super().__init__(coordinator)
 
@@ -78,7 +78,6 @@ class WinixManager(DataUpdateCoordinator):
         self,
         hass: HomeAssistant,
         entry: ConfigEntry,
-        auth_response: auth.WinixAuthResponse,
         scan_interval: int,
         client,
     ) -> None:
@@ -87,7 +86,6 @@ class WinixManager(DataUpdateCoordinator):
         # Always initialize _device_wrappers in case async_prepare_devices_wrappers
         # was not invoked.
         self._device_wrappers: list[WinixDeviceWrapper] = []
-        self._auth_response = auth_response
         self._client = client
         self._retry_on_error = False
         self.models: ModelsInfo = ModelsInfo()
@@ -104,17 +102,16 @@ class WinixManager(DataUpdateCoordinator):
         """Fetch the latest data from the source. This overrides the method in DataUpdateCoordinator."""
 
         LOGGER.info("Updating devices")
-        update_error: tuple[WinixTransientError, str] | None = None
+        failed = False
         updated_device = False
         for device_wrapper in self._device_wrappers:
             try:
                 await device_wrapper.update()
                 updated_device = True
-            except WinixTransientError as err:
-                if update_error is None:
-                    update_error = (err, device_wrapper.device_stub.alias)
+            except WinixTransientError:
+                failed = True
 
-        if update_error is None:
+        if not failed:
             self._retry_on_error = False
             return
 
@@ -123,68 +120,36 @@ class WinixManager(DataUpdateCoordinator):
         if updated_device and not self.last_update_success:
             self.async_update_listeners()
 
-        err, device_alias = update_error
         if not self._retry_on_error:
             self._retry_on_error = True
             raise UpdateFailed(
-                f"Transient error updating `{device_alias}` ({err}), will retry in {RETRY_INTERVAL_SECONDS} seconds",
+                f"Transient error updating Winix devices, will retry in {RETRY_INTERVAL_SECONDS} seconds",
                 retry_after=RETRY_INTERVAL_SECONDS,
-            ) from err
+            ) from None
 
         self._retry_on_error = False
         raise UpdateFailed(
-            f"Retry failed updating `{device_alias}` ({err}), resuming normal polling"
-        ) from err
+            "Retry failed updating Winix devices, resuming normal polling"
+        ) from None
 
     def update_features(self) -> None:
         """Update the supported features based on the current state."""
         for wrapper in self._device_wrappers:
             wrapper.update_features()
 
-    async def prepare_devices_wrappers(
-        self, access_token: str = "", id_token: str = ""
-    ) -> None:
-        """Prepare device wrappers.
-
-        Raises WinixException.
-        """
-        self._device_wrappers = []  # Reset device_stubs
-
-        token = access_token or self._auth_response.access_token
-        id_tok = id_token or self._auth_response.id_token
-        uuid = WinixAccount(token).get_uuid()
-
-        # Don't log the failure exceptions here, they are logged in the caller. Just raise them up.
-        device_stubs = await Helpers.get_device_stubs(self._client, token, uuid)
-
-        # boto3 call must run in an executor thread (synchronous I/O).
-        identity_id = await self.hass.async_add_executor_job(
-            Helpers.get_identity_id_sync, id_tok
-        )
-
-        if device_stubs:
-            for device_stub in device_stubs:
-                try:
-                    wrapper = WinixDeviceWrapper(
-                        self._client, device_stub, LOGGER, identity_id
-                    )
-                except ValueError as err:
-                    LOGGER.warning("Skipping device: %s", err)
-                    continue
-
-                try:
-                    await wrapper.async_initialize(token, uuid, self.models)
-                except Exception as err:
-                    LOGGER.warning(
-                        "Failed to initialize device %s: %s", device_stub.alias, err
-                    )
-                    raise
-
-                self._device_wrappers.append(wrapper)
-
-            LOGGER.info("%d devices found", len(self._device_wrappers))
-        else:
-            LOGGER.info("No devices found")
+    async def prepare_devices_wrappers(self, session: Session) -> None:
+        """Use short-lived credentials only during discovery."""
+        self._device_wrappers = []
+        for stub in await Helpers.get_device_stubs(self._client, session):
+            try:
+                wrapper = WinixDeviceWrapper(
+                    self._client, stub, LOGGER, session.identity_id
+                )
+            except ValueError:
+                LOGGER.warning("Skipping unsupported device")
+                continue
+            await wrapper.async_initialize(self.models)
+            self._device_wrappers.append(wrapper)
 
     def get_device_wrappers(self) -> list[WinixDeviceWrapper]:
         """Return the device wrapper objects."""

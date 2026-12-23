@@ -14,7 +14,10 @@ from custom_components.winix.driver import (
 )
 from custom_components.winix.stub import MyWinixDeviceStub
 
-from .common import TEST_DEVICE_ID  # noqa: TID251
+from .common import (
+    TEST_DEVICE_ID,  # noqa: TID251
+    set_json_body,
+)
 
 
 @pytest.fixture
@@ -129,19 +132,20 @@ def mock_airpurifier_driver_with_payload(
     """Return a mocked AirPurifierDriver instance."""
 
     connection_response = Mock()
-    connection_response.json = AsyncMock(
-        return_value={
+    set_json_body(
+        connection_response,
+        {
             "body": {
                 WinixDriver.CONNECTION_STATE_KEY: WinixDriver.CONNECTION_SUCCESS_VALUE
             }
-        }
+        },
     )
     connection_response.status = 200
 
     json_value = {"body": {"data": [{"attributes": request.param}]}}
 
     state_response = Mock()
-    state_response.json = AsyncMock(return_value=json_value)
+    set_json_body(state_response, json_value)
     state_response.status = 200
 
     client = Mock()  # aiohttp.ClientSession
@@ -168,19 +172,20 @@ def mock_dehumidifier_driver_with_payload(
     """Return a mocked DehumidifierDriver instance with preset payload."""
 
     connection_response = Mock()
-    connection_response.json = AsyncMock(
-        return_value={
+    set_json_body(
+        connection_response,
+        {
             "body": {
                 WinixDriver.CONNECTION_STATE_KEY: WinixDriver.CONNECTION_SUCCESS_VALUE
             }
-        }
+        },
     )
     connection_response.status = 200
 
     json_value = {"body": {"data": [{"attributes": request.param}]}}
 
     state_response = Mock()
-    state_response.json = AsyncMock(return_value=json_value)
+    set_json_body(state_response, json_value)
     state_response.status = 200
 
     client = Mock()  # aiohttp.ClientSession
@@ -207,19 +212,20 @@ def mock_air_conditioner_driver_with_payload(
     """Return a mocked AirConditionerDriver instance with preset payload."""
 
     connection_response = Mock()
-    connection_response.json = AsyncMock(
-        return_value={
+    set_json_body(
+        connection_response,
+        {
             "body": {
                 WinixDriver.CONNECTION_STATE_KEY: WinixDriver.CONNECTION_SUCCESS_VALUE
             }
-        }
+        },
     )
     connection_response.status = 200
 
     json_value = {"body": {"data": [{"attributes": request.param}]}}
 
     state_response = Mock()
-    state_response.json = AsyncMock(return_value=json_value)
+    set_json_body(state_response, json_value)
     state_response.status = 200
 
     client = Mock()  # aiohttp.ClientSession

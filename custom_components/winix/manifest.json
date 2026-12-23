@@ -1,17 +1,13 @@
 {
   "domain": "winix",
   "name": "Winix",
-  "documentation": "https://github.com/iprak/winix",
-  "requirements": [
-    "winix==0.3.0",
-    "pycryptodome==3.23.0"
-  ],
+  "documentation": "https://github.com/jiangbryn/winix/tree/hardened",
+  "requirements": [],
   "dependencies": [],
   "codeowners": [
-    "@iprak"
+    "@jiangbryn"
   ],
-  "issue_tracker": "https://github.com/iprak/winix/issues",
-  "version": "2.0.5",
+  "version": "2.0.6-hardened.1",
   "config_flow": true,
   "iot_class": "cloud_polling"
 }

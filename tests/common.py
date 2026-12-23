@@ -1,7 +1,10 @@
 """Tests for Winix component."""
 
+import json
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
+from homeassistant.core import HomeAssistant
 from pytest_homeassistant.common import MockConfigEntry
 from pytest_homeassistant.test_util.aiohttp import AiohttpClientMocker
 
@@ -9,10 +12,9 @@ from custom_components.winix.const import WINIX_AUTH_RESPONSE, WINIX_DOMAIN
 from custom_components.winix.device_wrapper import WinixDeviceWrapper
 from custom_components.winix.driver import WinixDriver
 from custom_components.winix.fan import WinixPurifier
+from custom_components.winix.helpers import Session
 from custom_components.winix.manager import WinixManager
 from custom_components.winix.stub import MyWinixDeviceStub
-from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
-from homeassistant.core import HomeAssistant
 
 TEST_DEVICE_ID = "847207352CE0_364yr8i989"
 
@@ -114,10 +116,10 @@ async def _init_integration(
             "custom_components.winix.Helpers.get_device_stubs",
             return_value=[test_device_stub],
         ),
-        patch("winix.WinixAccount.get_uuid"),
+        patch("custom_components.winix.Helpers.refresh", return_value={}),
         patch(
-            "custom_components.winix.manager.Helpers.get_identity_id_sync",
-            return_value="test_identity_id",
+            "custom_components.winix.Helpers.open_session",
+            return_value=Session("access", "device", "test_identity_id"),
         ),
     ):
         await hass.config_entries.async_setup(entry.entry_id)
@@ -130,7 +132,7 @@ def build_mock_wrapper(index: int = 0) -> WinixDeviceWrapper:
     """Return a mocked WinixDeviceWrapper instance."""
     client = Mock()
 
-    device_stub = Mock()
+    device_stub = Mock(id="fixture_device")
 
     device_stub.mac = f"f190d35456d{index}"
     device_stub.alias = f"Purifier{index}"
@@ -146,7 +148,7 @@ def build_mock_dehumidifier_wrapper(index: int = 0) -> WinixDeviceWrapper:
     """Return a mocked WinixDeviceWrapper instance configured as a dehumidifier."""
     client = Mock()
 
-    device_stub = Mock()
+    device_stub = Mock(id="fixture_device")
     device_stub.mac = f"f190d35456d{index}"
     device_stub.alias = f"Dehumidifier{index}"
     device_stub.product_group = "Deh01"
@@ -162,7 +164,7 @@ def build_mock_air_conditioner_wrapper(index: int = 0) -> WinixDeviceWrapper:
     """Return a mocked WinixDeviceWrapper instance configured as an air conditioner."""
     client = Mock()
 
-    device_stub = Mock()
+    device_stub = Mock(id="fixture_device")
     device_stub.mac = f"f190d35456d{index}"
     device_stub.alias = f"AirConditioner{index}"
     device_stub.product_group = "Acn01"
@@ -199,3 +201,11 @@ def build_purifier(
     # Use unique_id as entity_id, this is required for async_update_ha_state
     device.entity_id = device.unique_id
     return device
+
+
+def set_json_body(response, data):
+    """Supply an aiohttp-style streaming reply."""
+    response.content = MagicMock()
+    response.content.iter_chunked.return_value.__aiter__.return_value = [
+        json.dumps(data).encode()
+    ]

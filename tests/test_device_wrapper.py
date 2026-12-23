@@ -403,7 +403,7 @@ async def test_async_set_preset_mode_invalid() -> None:
     """Test invalid preset mode."""
 
     client = Mock()
-    device_stub = Mock()
+    device_stub = Mock(id="fixture_device")
 
     logger = Mock()
     logger.debug = Mock()
